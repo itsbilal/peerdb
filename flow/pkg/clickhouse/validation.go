@@ -216,6 +216,29 @@ func ValidateClickHousePeer(
 	}
 
 	// Staging validation
+	// Verify the user can read from S3, which syncing relies on to read staged data.
+	// GRANT READ ON S3 exists since CH 25.8 and is implied by the legacy
+	// GRANT S3 ON *.*; on older versions fall back to checking the legacy grant. If both
+	// checks fail, we're likely on CH 24.8 or older, and we just log a warning.
+	s3GrantChecked := false
+	for _, stmt := range []string{"CHECK GRANT READ ON S3", "CHECK GRANT S3 ON *.*"} {
+		var hasS3Grant bool
+		if err := QueryRow(ctx, logger, conn, stmt).Scan(&hasS3Grant); err != nil {
+			var chException *clickhouse.Exception
+			if errors.As(err, &chException) && chproto.Error(chException.Code) == chproto.ErrSyntaxError {
+				continue
+			}
+			return fmt.Errorf("failed to validate S3 read grant: %w", err)
+		}
+		if !hasS3Grant {
+			return errors.New("failed to validate S3 read grant: user lacks READ on S3 (fix with GRANT READ ON S3 or GRANT S3 on *.*")
+		}
+		s3GrantChecked = true
+		break
+	}
+	if !s3GrantChecked {
+		logger.Warn("[clickhouse] CHECK GRANT not supported by this ClickHouse version, skipping S3 grant validation")
+	}
 
 	// validate staging storage
 	if err := stagingValidator(ctx); err != nil {
